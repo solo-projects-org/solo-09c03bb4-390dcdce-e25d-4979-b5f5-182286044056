@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>摄影展评分复核</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header>
+    <h1>摄影展评分复核</h1>
+    <p class="sub">多数意见成环时，找出该先复核哪位评委的评分</p>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>① 评委与作品</h2>
+      <div class="cols">
+        <div>
+          <h3>评委</h3>
+          <ul id="judge-list" class="tags"></ul>
+          <div class="row">
+            <input id="judge-name" placeholder="新评委姓名">
+            <button id="add-judge">添加评委</button>
+          </div>
+        </div>
+        <div>
+          <h3>作品</h3>
+          <ul id="work-list" class="tags"></ul>
+          <div class="row">
+            <input id="work-title" placeholder="新作品名称">
+            <button id="add-work">添加作品</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>② 评分（录入 / 改分 / 撤分，均为待生效）</h2>
+      <div class="row">
+        <select id="score-judge"></select>
+        <select id="score-work"></select>
+        <input id="score-value" type="number" step="any" placeholder="分数" style="width:7em">
+        <button id="save-score">保存评分</button>
+        <button id="withdraw-score" class="warn">撤销评分</button>
+      </div>
+      <p class="hint">修改先进入"待生效"，点击"开始核算"后才与报告一起生效。</p>
+      <h3>当前生效评分</h3>
+      <div id="score-table"></div>
+      <h3>待生效修改 <button id="clear-pending" class="small warn">清空待生效</button></h3>
+      <ul id="pending-list"></ul>
+    </section>
+
+    <section class="card">
+      <h2>③ 核算</h2>
+      <div class="row">
+        <button id="settle" class="primary">开始核算</button>
+        <label class="hint">演示：核算耗时(秒)
+          <input id="settle-delay" type="number" min="0" max="30" step="0.5" value="0" style="width:5em">
+        </label>
+        <label class="hint"><input id="settle-fail" type="checkbox"> 注入失败（验证回滚）</label>
+      </div>
+      <div id="settle-msg"></div>
+    </section>
+
+    <section class="card">
+      <h2>④ 多数关系报告（最新一份）</h2>
+      <div id="report"></div>
+    </section>
+  </main>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
