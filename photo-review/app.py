@@ -7,6 +7,10 @@
 - 报告：两两比较（只算都打过分的评委，高分一票，同分弃权）、多数关系成环时
   给出一条冲突环、复核名单（去掉某位评委全部评分后全场由有环变无环才列入，
   并附去掉后满足各对多数胜负的一种顺序）。
+- 票册核对（ledger）：上传只有两两比较的 CSV（评委、作品甲、作品乙、结果），
+  按已登记名单核对每位评委每对作品恰有一行，并为每位评委构造示例评分逐行
+  复现票册；全批通过才一起换上票册、示例评分和试算报告，否则整批退回并指出
+  评委与冲突的原表行号。核对/试算不读写正式评分、待生效草稿与正式报告。
 
 演示/测试钩子（仅用于展示事务行为，见 README）：
 - POST /api/settle?delay=秒      核算前停顿，模拟慢核算
@@ -23,6 +27,7 @@ from flask import Flask, g, jsonify, render_template, request
 
 import core
 import db as dbmod
+import ledger
 
 MAX_SETTLE_DELAY = 30.0
 
@@ -194,6 +199,137 @@ def create_app():
         conn = get_db()
         cur = conn.execute("DELETE FROM pending_scores")
         return jsonify({"ok": True, "cleared": cur.rowcount})
+
+    # ---------- 票册核对与试算（独立于正式评分、草稿与报告） ----------
+
+    def _roster(conn):
+        judges = [r["name"] for r in conn.execute(
+            "SELECT name FROM judges ORDER BY id")]
+        works = [r["title"] for r in conn.execute(
+            "SELECT title FROM works ORDER BY id")]
+        return judges, works
+
+    def _batch_row(conn, batch_id=None):
+        if batch_id is None:
+            return conn.execute(
+                "SELECT * FROM ledger_batches ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        return conn.execute(
+            "SELECT * FROM ledger_batches WHERE id = ?", (batch_id,)).fetchone()
+
+    def _batch_json(row):
+        return {
+            "id": row["id"],
+            "created_at": row["created_at"],
+            "source_name": row["source_name"],
+            "judge_count": row["judge_count"],
+            "work_count": row["work_count"],
+            "row_count": row["row_count"],
+            "csv": row["csv"],
+            "example_scores": json.loads(row["example_scores"]),
+            "trial_report": json.loads(row["trial_report"]),
+        }
+
+    @app.post("/api/ledger")
+    def upload_ledger():
+        """上传票册 CSV，核对通过才整体换上；否则整批退回（不落任何一行）。
+
+        请求体可为 multipart/form-data 的 file 字段，或原始 CSV 文本
+        （text/csv 等）。返回：
+          200 通过：batch（新换上的票册、示例评分、试算报告）
+          422 退回：errors（逐条指出评委与原表行号）与 checks
+        """
+        upload = request.files.get("file")
+        if upload is not None:
+            raw = upload.read()
+            source_name = upload.filename
+        else:
+            raw = request.get_data()
+            source_name = None
+
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return jsonify({
+                "status": "rejected",
+                "errors": [{"kind": "encoding", "judge": None, "row_nos": [],
+                            "message": "文件不是 UTF-8 编码，无法读取",
+                            "detail": {}}],
+                "checks": {"expected_rows": 0, "actual_rows": 0, "valid_rows": 0},
+            }), 422
+
+        conn = get_db()
+        judges, works = _roster(conn)
+        created = datetime.now(timezone.utc).isoformat()
+
+        if not judges or not works:
+            return jsonify({
+                "status": "rejected",
+                "errors": [{"kind": "roster", "judge": None, "row_nos": [],
+                            "message": "已登记名单为空，请先登记评委与作品",
+                            "detail": {}}],
+                "checks": {"expected_rows": 0, "actual_rows": 0, "valid_rows": 0},
+            }), 422
+
+        rows, parse_errors, _meta = ledger.parse_csv(text)
+        result = ledger.check_and_build(rows, judges, works, created)
+        errors = parse_errors + result["errors"]
+        if errors:
+            return jsonify({
+                "status": "rejected",
+                "errors": errors,
+                "checks": result["checks"],
+            }), 422
+
+        # 整批通过：在一个事务里写入这一批票册/示例评分/试算报告。
+        # 只写 ledger_batches，不触碰 scores / pending_scores / reports。
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = conn.execute(
+                """INSERT INTO ledger_batches
+                   (created_at, source_name, judge_count, work_count, row_count,
+                    csv, example_scores, trial_report)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (created, source_name, len(judges), len(works), len(rows),
+                 text,
+                 json.dumps(result["example_scores"], ensure_ascii=False),
+                 json.dumps(result["report"], ensure_ascii=False)))
+            conn.execute("COMMIT")
+        except Exception as e:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            return jsonify({"error": f"写入票册失败，未换上新批次：{e}"}), 500
+
+        row = _batch_row(conn, cur.lastrowid)
+        return jsonify({"status": "accepted", "batch": _batch_json(row)})
+
+    @app.get("/api/ledger")
+    def latest_ledger():
+        """上一次通过核对的票册、示例评分与试算报告。"""
+        conn = get_db()
+        row = _batch_row(conn)
+        if row is None:
+            return jsonify({"error": "还没有通过核对的票册"}), 404
+        return jsonify(_batch_json(row))
+
+    @app.get("/api/ledgers")
+    def list_ledgers():
+        conn = get_db()
+        rows = conn.execute(
+            """SELECT id, created_at, source_name, judge_count, work_count,
+                      row_count
+               FROM ledger_batches ORDER BY id DESC""").fetchall()
+        return jsonify([dict(r) for r in rows])
+
+    @app.get("/api/ledger/<int:batch_id>")
+    def ledger_by_id(batch_id):
+        conn = get_db()
+        row = _batch_row(conn, batch_id)
+        if row is None:
+            return jsonify({"error": "票册批次不存在"}), 404
+        return jsonify(_batch_json(row))
 
     # ---------- 核算（评分与报告同事务生效） ----------
 
